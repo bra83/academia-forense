@@ -1,0 +1,78 @@
+name: Isolated Windows filesystem regression
+on:
+  push:
+    branches: [qa/powershell-c01-c02-20261129]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - name: Synthetic filesystem checks
+        shell: ${{ matrix.shell }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $root | Out-Null
+          function Assert-True($condition, $label) {
+            if (-not $condition) { throw "FAIL: $label" }
+            Write-Host "PASS: $label"
+          }
+          function Assert-Throws([scriptblock]$action, [string]$label) {
+            $failed = $false
+            try { & $action | Out-Null } catch { $failed = $true }
+            Assert-True $failed $label
+          }
+          function Compare-Copy([string]$source, [string]$destination) {
+            Copy-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
+            $a = (Get-FileHash -LiteralPath $source -Algorithm SHA256 -ErrorAction Stop).Hash
+            $b = (Get-FileHash -LiteralPath $destination -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($a -notmatch '^[0-9a-fA-F]{64}$' -or $b -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid hash' }
+            $a -eq $b
+          }
+          try {
+            Write-Host "PS version: $($PSVersionTable.PSVersion)"
+            $src = Join-Path $root 'a.txt'
+            $dst = Join-Path $root 'b.txt'
+            [IO.File]::WriteAllBytes($src, [byte[]](1,2,3))
+            Assert-True (Compare-Copy $src $dst) 'C01 identical copy'
+            $original = (Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop).Hash
+            [IO.File]::AppendAllText($dst, 'changed', [Text.Encoding]::UTF8)
+            Assert-True (-not ((Get-FileHash -LiteralPath $dst -Algorithm SHA256 -ErrorAction Stop).Hash -eq $original)) 'C01 changed copy'
+            Assert-Throws { Compare-Copy (Join-Path $root 'missing.txt') $dst } 'C01 missing source'
+            Assert-Throws { Compare-Copy $src (Join-Path $root 'missingdir/b.txt') } 'C01 failed copy destination'
+            Assert-True ($null -notmatch '^[0-9a-fA-F]{64}$') 'C01 null rejected'
+            Assert-True ('' -notmatch '^[0-9a-fA-F]{64}$') 'C01 empty rejected'
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            & icacls $src /deny "*${sid}:(R)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL setup failed' }
+            try {
+              Assert-Throws { Get-FileHash -LiteralPath $src -Algorithm SHA256 -ErrorAction Stop } 'C01 ACL denied hash read'
+              Assert-Throws { Compare-Copy $src $dst } 'C01 ACL denied copy fails closed'
+            } finally {
+              & icacls $src /remove:d "*$sid" | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'ACL restore failed' }
+            }
+            $sub = Join-Path $root 'hidden-dir'
+            New-Item -ItemType Directory -Path $sub | Out-Null
+            $hidden = Join-Path $sub 'hidden.txt'
+            [IO.File]::WriteAllText($hidden, 'fixture')
+            [IO.File]::SetAttributes($hidden, [IO.FileAttributes]::Hidden)
+            [IO.File]::SetAttributes($sub, [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::Hidden)
+            $visible = @(Get-ChildItem -LiteralPath $root -File -Recurse -ErrorAction Stop)
+            $all = @(Get-ChildItem -LiteralPath $root -File -Recurse -Force -ErrorAction Stop | Select-Object FullName,Length,LastWriteTimeUtc)
+            $txt = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force -ErrorAction Stop | Where-Object { $_.Extension -eq '.txt' } | Select-Object Name,Length)
+            Assert-True ($visible.FullName -notcontains $hidden) 'C02 baseline omits hidden'
+            Assert-True ($all.FullName -contains $hidden) 'C02 Force finds hidden file in hidden directory'
+            Assert-True ($all.FullName -contains $src) 'C02 normal file included'
+            Assert-True ($txt.Name -contains 'hidden.txt') 'C02 filtered inventory includes hidden'
+            Assert-Throws { Get-ChildItem -LiteralPath (Join-Path $root 'no-such-directory') -File -Recurse -Force -ErrorAction Stop } 'C02 missing scope fails closed'
+            Write-Host 'ALL 13 ASSERTIONS PASSED'
+          } finally {
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+          }
