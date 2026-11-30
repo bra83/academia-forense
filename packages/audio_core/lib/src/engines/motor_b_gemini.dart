@@ -198,7 +198,7 @@ class GeminiTtsClient {
     // Gemini may return either headerless PCM or a complete RIFF/WAV.
     // Never prepend a second WAV header (Android players then reject it).
     final decoded = base64Decode(base64Data);
-    final isWav = decoded.length >= 44 &&
+    final isWav = decoded.length >= 12 &&
         decoded[0]==0x52 && decoded[1]==0x49 &&
         decoded[2]==0x46 && decoded[3]==0x46 &&
         decoded[8]==0x57 && decoded[9]==0x41 &&
@@ -244,12 +244,50 @@ class GeminiTtsClient {
     );
   }
 
-  /// Extracts base64 audio data from either generateContent or legacy TTS response formats.
   static String _apiStatus(String body) {
     try {
       final data = jsonDecode(body);
       final status = data['error']?['status'];
-      if (status is String && RegExp(r'^[A-Z_]{1,64}
+      if (status is String && RegExp(r'^[A-Z_]{1,64}$').hasMatch(status)) return status;
+    } catch (_) {}
+    return 'erro da API';
+  }
+
+  // RIFF chunks may contain JUNK, LIST, extended fmt or padding before data.
+  static ({int rate, Uint8List pcm}) _readPcmWave(Uint8List bytes) {
+    final view = ByteData.sublistView(bytes);
+    final end = view.getUint32(4, Endian.little) + 8;
+    if (end < 12 || end > bytes.length) throw const FormatException('WAV truncado.');
+    int? rate;
+    Uint8List? pcm;
+    var pos = 12;
+    while (pos + 8 <= end) {
+      final tag = ascii.decode(bytes.sublist(pos, pos + 4), allowInvalid: true);
+      final size = view.getUint32(pos + 4, Endian.little);
+      final start = pos + 8;
+      final next = start + size + (size.isOdd ? 1 : 0);
+      if (next > end) throw const FormatException('Bloco WAV truncado.');
+      if (tag == 'fmt ') {
+        if (size < 16 || view.getUint16(start, Endian.little) != 1 ||
+            view.getUint16(start + 2, Endian.little) != 1 ||
+            view.getUint16(start + 14, Endian.little) != 16 ||
+            view.getUint16(start + 12, Endian.little) != 2) {
+          throw const FormatException('WAV não é PCM mono de 16 bits.');
+        }
+        rate = view.getUint32(start + 4, Endian.little);
+      } else if (tag == 'data' && pcm == null) {
+        pcm = Uint8List.fromList(bytes.sublist(start, start + size));
+      }
+      pos = next;
+    }
+    if (pos != end || rate == null || rate < 8000 || rate > 192000 ||
+        pcm == null || pcm.isEmpty || pcm.length.isOdd) {
+      throw const FormatException('WAV sem formato ou amostras válidas.');
+    }
+    return (rate: rate, pcm: pcm);
+  }
+
+  static ({String data, String mime}) _extractAudio(String responseBody) {
     final Map<String, dynamic> data;
     try {
       data = jsonDecode(responseBody) as Map<String, dynamic>;
