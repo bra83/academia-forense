@@ -942,7 +942,7 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
           autocorrect:false,
           decoration:const InputDecoration(
             labelText:'Modelo Gemini de voz TTS',
-            hintText:'gemini-2.5-flash-preview-tts',
+            hintText:'gemini-3.8-flash-lite-tts',
             border:OutlineInputBorder())),
         const SizedBox(height:7),
         OutlinedButton.icon(
