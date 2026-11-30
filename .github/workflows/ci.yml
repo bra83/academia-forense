@@ -46,6 +46,12 @@ jobs:
           cd ../persistence_core && flutter test
           cd ../../apps/academia_flutter && flutter test
 
+      - name: Run Gemini TTS and audio core regression tests
+        run: |
+          cd packages/audio_core
+          flutter pub get
+          flutter test
+
       - name: Restore permanent Android signing key
         id: signing
         env:
