@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:audio_core/audio_core.dart';
@@ -21,6 +23,13 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
   // A hidden, persistent voice panel must not initialize native audio until
   // playback actually starts. Flutter widget tests also lack audio plugins.
   AudioPlayer? _geminiPlayer;
+  Directory? _geminiAudioDir;
+  File? _geminiAudioFile;
+  Future<void> _clearGeminiAudio() async {
+    final dir=_geminiAudioDir;
+    _geminiAudioDir=null;_geminiAudioFile=null;
+    try { if(dir!=null) await dir.delete(recursive:true); } catch (_) {}
+  }
   AudioPlayer get _player {
     final existing=_geminiPlayer;
     if(existing!=null)return existing;
@@ -52,14 +61,14 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
   void initState() {
     super.initState();
     _progress=_kokoro.progressStream.listen((event){
-      if (!mounted) return;
+      if (!mounted || _engine!=AudioEngine.kokoroLocal) return;
       if (event.state==MotorPlaybackState.stopped ||
           event.state==MotorPlaybackState.error) {
         setState(()=>_playing=false);
       }
     });
     _errors=_kokoro.errorStream.listen((err){
-      if (mounted) setState(() {
+      if (mounted && _engine==AudioEngine.kokoroLocal) setState(() {
         _playing=false;
         _working=false;
         _message='Erro Kokoro: '+err;
@@ -109,6 +118,7 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
       await _kokoro.stop();
     } catch (_) {}
     try{await _geminiPlayer?.stop();}catch(_){}
+    await _clearGeminiAudio();
     if(mounted)setState(()=>_stopping=false);
   }
 
@@ -149,9 +159,10 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
         });
       } else {
         final key=await widget.getApiKey();
-        final model=widget.speechModel;
-        if (key==null || key.isEmpty || model==null || model.isEmpty) {
-          throw StateError('Configure a chave e o modelo Gemini TTS nas configurações.');
+        final configured=widget.speechModel?.trim();
+        final model=configured==null||configured.isEmpty?GeminiTtsClient.defaultModel:configured;
+        if (key==null || key.trim().isEmpty) {
+          throw StateError('Configure a chave Gemini nas configurações.');
         }
         if(!mounted||round!=_generation)return;
         final clean=model.startsWith('models/')?model.substring(7):model;
@@ -184,11 +195,11 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
       if(!mounted||round!=_generation)return null;
       try{
         return await client.synthesize(chunkId:chunk.id,text:chunk.text,
-          paragraphIndex:chunk.paragraphIndex,voiceName:voice).timeout(const Duration(seconds:60));
+          paragraphIndex:chunk.paragraphIndex,voiceName:voice) .timeout(const Duration(seconds:95));
       }catch(e){
         if(!mounted||round!=_generation)return null;
         _requestError=e.toString();
-        if(e is GeminiAuthException||e is GeminiModelNotFoundException||e is GeminiQuotaExceededException)return null;
+        if(e is GeminiAuthException||e is GeminiModelNotFoundException||e is GeminiQuotaExceededException||e is FormatException||(e is GeminiTtsException&&e.statusCode==400))return null;
         if(attempt<2)await Future<void>.delayed(Duration(milliseconds:800*(attempt+1)));
       }
     }
@@ -199,6 +210,8 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
     if(!mounted||!_playing||_engine!=AudioEngine.geminiOnline)return;
     if(_index>=_chunks.length){
       _client?.close();_client=null;_prefetch=null;
+      await _clearGeminiAudio();
+      if(!mounted||!_playing)return;
       setState((){_playing=false;_message='Leitura da página concluída.';});
       return;
     }
@@ -213,9 +226,29 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
       _prefetchIndex=_index;
       _prefetch=_index<_chunks.length?_synthesize(_index,round):null;
       final player=_player;
-      await player.play(BytesSource(audio.wavBytes));
-      if(!mounted||round!=_generation){await player.stop();return;}
-      await player.setPlaybackRate(_speed);
+      // Use a real .wav file on Android instead of a raw byte data source.
+      final previous=_geminiAudioFile;
+      final root=await getTemporaryDirectory();
+      if(!mounted||round!=_generation)return;
+      final dir=_geminiAudioDir??await root.createTemp('academy_gemini_');
+      if(!mounted||round!=_generation){
+        if(dir!=_geminiAudioDir)await dir.delete(recursive:true);
+        return;
+      }
+      _geminiAudioDir=dir;
+      final file=File('${dir.path}/chunk_${round}_$index.wav');
+      await file.writeAsBytes(audio.wavBytes,flush:true);
+      if(!mounted||round!=_generation)return;
+      _geminiAudioFile=file;
+      await player.play(DeviceFileSource(file.path,mimeType:'audio/wav'));
+      if(!mounted||round!=_generation)return;
+      if(previous!=null&&previous.path!=file.path){
+        try{await previous.delete();}catch(_){}
+      }
+      // Failure to set a non-default rate must not discard generated audio.
+      try{await player.setPlaybackRate(_speed);}catch(_){
+        if(mounted&&round==_generation)setState(()=>_message='Áudio em reprodução; velocidade não suportada pelo player.');
+      }
       if(mounted&&round==_generation)setState(()=>_message='Gemini '+_geminiVoice+
         ' — trecho '+(index+1).toString()+'/'+_chunks.length.toString());
     }catch(e){
@@ -235,8 +268,9 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
     setState((){_working=true;_canResume=false;});
     try{
       final key=await widget.getApiKey();
-      final model=widget.speechModel;
-      if(key==null||key.isEmpty||model==null||model.isEmpty)throw StateError('Chave ou modelo ausente.');
+      final configured=widget.speechModel?.trim();
+      final model=configured==null||configured.isEmpty?GeminiTtsClient.defaultModel:configured;
+      if(key==null||key.trim().isEmpty)throw StateError('Chave Gemini ausente.');
       if(!mounted||round!=_generation)return;
       _client=GeminiTtsClient(apiKey:key,model:model.startsWith('models/')?model.substring(7):model);
       _requestError='';
@@ -257,7 +291,10 @@ class _VoiceReaderV2State extends State<VoiceReaderV2> {
     if (_errors!=null) unawaited(_errors!.cancel());
     if (_finished!=null) unawaited(_finished!.cancel());
     unawaited(_kokoro.dispose().catchError((Object _){}));
-    if(_geminiPlayer!=null)unawaited(_geminiPlayer!.dispose());
+    final player=_geminiPlayer;
+    unawaited(() async {
+      try { await player?.dispose(); } finally { await _clearGeminiAudio(); }
+    }());
     super.dispose();
   }
 
