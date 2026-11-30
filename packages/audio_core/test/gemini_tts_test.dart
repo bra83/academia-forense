@@ -68,7 +68,8 @@ void main() {
 
       final mockHttp = MockClient((request) async {
         expect(request.url.path, contains('generateContent'));
-        expect(request.url.queryParameters['key'], 'test-api-key');
+        expect(request.url.queryParameters.containsKey('key'), isFalse);
+        expect(request.headers['x-goog-api-key'], 'test-api-key');
 
         final responseJson = {
           'candidates': [
