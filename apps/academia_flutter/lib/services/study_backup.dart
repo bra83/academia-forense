@@ -4,12 +4,13 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../labs/guided_lab_catalog.dart';
 
 /// Portable study preferences only; never exports credentials or database files.
 class StudyBackup {
   static const schema='academia-forense-study-backup-v1';
   static const maxBytes=16*1024*1024;
-  static bool allowed(String key)=>RegExp(r'^(source_reader_(font|dark|last_chapter|page_\d+|marks_\d+|highlights_\d+)|academia_lesson_correct_\d+)$').hasMatch(key);
+  static bool allowed(String key)=>key=='guided_lab_v1_selected'||guidedLabs.any((l)=>key=='guided_lab_v1_'+l.id)||RegExp(r'^(source_reader_(font|dark|last_chapter|page_\d+|marks_\d+|highlights_\d+)|academia_lesson_correct_\d+)$').hasMatch(key);
 
   static Uint8List encode(SharedPreferences prefs){
     final data=<String,dynamic>{};
@@ -37,6 +38,17 @@ class StudyBackup {
   }
 
   static bool _valid(String key,dynamic value){
+    if(key=='guided_lab_v1_selected')return value is String&&guidedLabs.any((l)=>l.id==value);
+    if(key.startsWith('guided_lab_v1_')){
+      try{
+        if(value is! String||value.length>60000)return false;
+        final l=guidedLabs.firstWhere((l)=>key=='guided_lab_v1_'+l.id);
+        final data=jsonDecode(value);
+        return data is Map&&data['labId']==l.id&&data['chapter']==l.chapter&&
+          data['answer']==l.correct&&data['input']==l.input&&data['output'] is String&&
+          data['conclusion'] is String&&(data['conclusion'] as String).trim().isNotEmpty;
+      }catch(_){return false;}
+    }
     if(key=='source_reader_font')return value is num&&value>=12&&value<=36;
     if(key=='source_reader_dark'||key.startsWith('academia_lesson_correct_'))return value is bool;
     if(key.startsWith('source_reader_highlights_')){
