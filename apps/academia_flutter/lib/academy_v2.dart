@@ -17,6 +17,8 @@ import 'chapters/quiz_v2.dart';
 import 'services/offline_library.dart';
 import 'services/report_v2.dart';
 import 'services/study_backup.dart';
+import 'labs/guided_lab_panel.dart';
+import 'labs/guided_lab_catalog.dart';
 
 class AcademiaV2Screen extends StatefulWidget {
   const AcademiaV2Screen({super.key, required this.database,this.privateLibrary, this.fixtureMode = false});
@@ -815,15 +817,56 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
         FilledButton(
           onPressed:_caseSelections.length!=facts.length?null:()=>setState(()=>_showCaseAnswer=true),
           child:const Text('Corrigir classificação')),
-        if(_showCaseAnswer)Text('Acertos: '+score.toString()+'/3. '
-          'A inferência não prova quem operava o aparelho. '
-          'Esta atividade não é um exame de proficiência.'),
+        if(_showCaseAnswer)...[
+          Text('Acertos: '+score.toString()+'/3.'),
+          const Text('1. Fato documentado: o registro contém uma conexão; a origem e a integridade do registro ainda precisam ser verificadas.'),
+          const Text('2. Inferência não sustentada: uma conexão não demonstra quem segurava o aparelho.'),
+          const Text('3. Hipótese alternativa: o uso por outra pessoa é uma possibilidade a investigar, não um fato provado.'),
+          const Text('Esta atividade não é um exame de proficiência.'),
+        ],
       ]),icon:Icons.account_tree_outlined);
   }
 
+  Future<void> _recordGuidedRun(GuidedLab lab,String input,String result) async {
+    if(widget.fixtureMode)return;
+    final labId='academia_guided_lab_'+lab.id;
+    await db.transaction(() async {
+      await db.curriculumDao.insertCurriculum(CurriculumsCompanion.insert(
+        id:'academia_pratica',name:'Práticas locais',version:'1',
+        description:'Exercícios com dados informados pelo aluno'));
+      await db.curriculumDao.insertVolume(VolumesCompanion.insert(
+        id:'academia_pratica_v0',curriculumId:'academia_pratica',
+        volumeNumber:0,title:'Práticas',discipline:'Laboratórios didáticos',
+        description:'Treino, sem certificação de competência',totalChapters:1));
+      await db.curriculumDao.insertChapter(ChaptersCompanion.insert(
+        id:'academia_pratica_ch0',volumeId:'academia_pratica_v0',
+        chapterNumber:0,title:'Práticas avulsas',orderIndex:0));
+      await db.laboratoryDao.insertLaboratory(LaboratoriesCompanion.insert(
+        id:labId,chapterId:'academia_pratica_ch0',domain:lab.domain.value,
+        title:lab.title,environmentType:'Oficina guiada sintética',
+        instructionsMarkdown:lab.context+'\n'+lab.steps.join('\n'),
+        verificationRubricJson:jsonEncode({'chapter':lab.chapter,'level':lab.level,'labId':lab.id})));
+      await db.laboratoryDao.recordLaboratoryRun(LaboratoryRunsCompanion.insert(
+        id:'guided_labrun_'+DateTime.now().microsecondsSinceEpoch.toString(),
+        laboratoryId:labId,isPassed:false,
+        commandsExecutedJson:jsonEncode({'input':input,'original':input==lab.input}),
+        metricsJson:drift.Value(jsonEncode({'result':result,'evaluated':false,'didactic':true}))));
+    });
+    await _refreshMetrics();
+  }
+
   Widget _labTab()=>ListView(padding:const EdgeInsets.all(16),children:[
-    _topTitle('Laboratórios Periciais','Exercícios com entradas reais editáveis e resultados calculados.'),
-    _infoCard('Executar prática',Column(
+    _topTitle('Laboratórios Periciais','Aprenda a investigar: leia o caso, escolha o método, execute os dados e justifique suas conclusões.'),
+    GuidedLabPanel(
+      onRecord:_recordGuidedRun,
+      onOpenChapter:(n)=>_openNativeBook(n),
+      chapterAvailable:(n)=>_catalog.any((c)=>c.number==n)&&_library.chapter(n)!=null,
+    ),
+    Card(child:ExpansionTile(
+      title:const Text('Ferramentas livres (modo de exploração)'),
+      subtitle:const Text('Calculadoras avulsas, sem avaliação de proficiência.'),
+      leading:const Icon(Icons.biotech_outlined),
+      children:[Padding(padding:const EdgeInsets.all(16),child:Column(
       crossAxisAlignment:CrossAxisAlignment.start,children:[
         DropdownButtonFormField<LabDomain>(
           value:_domain,isExpanded:true,
@@ -847,7 +890,7 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
             borderRadius:BorderRadius.circular(8)),
           child:SelectableText(_labOutput,style:const TextStyle(
             fontFamily:'monospace',fontSize:13))),
-      ]),icon:Icons.biotech_outlined),
+      ]))])),
     _caseExercise(),
   ]);
 
