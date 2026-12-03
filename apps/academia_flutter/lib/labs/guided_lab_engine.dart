@@ -2,32 +2,68 @@ import 'dart:convert';
 import 'package:laboratory_core/laboratory_core.dart';
 import 'guided_lab_catalog.dart';
 
-/// Calculations for the synthetic workshops. Never access external evidence.
-String executeGuidedLab(GuidedLab lab, String input) {
+/// The free tools and guided workshops share the same validated calculations.
+/// Hashing a single text in free mode preserves every UTF-8 byte.
+String executeFreeLab(LabDomain domain, String input) {
+  if(domain==LabDomain.digitalForensics){
+    if(input.length>20000)throw const FormatException('Limite de 20.000 caracteres.');
+    final bytes=utf8.encode(input);
+    final hashes=DigitalForensicsExecutor.calculateHashes(bytes);
+    return 'Texto UTF-8: '+bytes.length.toString()+' bytes\nSHA-256: '+hashes.sha256+
+      '\nMD5 (legado): '+hashes.md5+
+      '\nEspaços e quebras de linha preservados. Hash não demonstra autoria ou autenticidade.';
+  }
+  return _execute(domain,input);
+}
+
+String executeGuidedLab(GuidedLab lab, String input)=>_execute(lab.domain,input);
+
+bool _validUtc(String value){
+  final m=RegExp(r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?Z$').firstMatch(value);
+  if(m==null)return false;
+  final parsed=DateTime.tryParse(value);
+  if(parsed==null)return false;
+  final actual=[parsed.year,parsed.month,parsed.day,parsed.hour,parsed.minute,parsed.second];
+  for(var i=0;i<actual.length;i++){
+    if(actual[i]!=int.parse(m.group(i+1)!))return false;
+  }
+  return true;
+}
+
+String _execute(LabDomain domain,String input) {
   if (input.trim().isEmpty || input.length > 20000) {
     throw const FormatException('Informe uma entrada não vazia, de até 20.000 caracteres.');
   }
-  switch (lab.domain) {
+  switch (domain) {
     case LabDomain.telephony:
       final lines = const LineSplitter().convert(input).where((s) => s.trim().isNotEmpty).toList();
       const header = 'call_id,timestamp,caller_msisdn,callee_msisdn,duration_sec,cell_tower_id';
-      if (lines.length < 2 || lines.first.trim() != header) {
-        throw const FormatException('Use o cabeçalho indicado e pelo menos um registro.');
+      final coordinates=lines.isNotEmpty&&lines.first.trim()==header+',latitude,longitude';
+      if (lines.length < 2 || (!coordinates&&lines.first.trim()!=header)) {
+        throw const FormatException('Use o cabeçalho indicado e pelo menos um registro. Coordenadas opcionais: latitude,longitude.');
       }
       final ids = <String>{};
+      final duplicates=<String>{};
       for (final line in lines.skip(1)) {
         final fields = line.split(',').map((s) => s.trim()).toList();
-        if (fields.length != 6 || fields.any((s) => s.isEmpty)) {
-          throw const FormatException('Cada registro deve conter seis campos preenchidos.');
+        if (fields.length != (coordinates?8:6) || fields.any((s) => s.isEmpty||s.contains('"'))) {
+          throw const FormatException('Campos incompletos ou CSV fora do formato simples desta oficina.');
         }
-        if (!ids.add(fields[0])) {
-          return 'ALERTA: chave call_id repetida: '+fields[0]+
+        if (!ids.add(fields[0])) duplicates.add(fields[0]);
+        final duration=int.tryParse(fields[4]);
+        if (!_validUtc(fields[1]) || duration==null || duration<0 || duration>1000000000) {
+          throw const FormatException('Verifique data UTC válida com Z e duração inteira entre 0 e 1.000.000.000 segundos.');
+        }
+        if(coordinates){
+          final lat=double.tryParse(fields[6]),lon=double.tryParse(fields[7]);
+          if(lat==null||lon==null||!lat.isFinite||!lon.isFinite||lat.abs()>90||lon.abs()>180){
+            throw const FormatException('Coordenadas inválidas.');
+          }
+        }
+      }
+      if(duplicates.isNotEmpty){
+        return 'ALERTA: chave call_id repetida: '+duplicates.join(', ')+
               '. Agregação suspensa. Preserve o original e confira a duplicidade.';
-        }
-        if (!fields[1].endsWith('Z') || DateTime.tryParse(fields[1]) == null ||
-            (int.tryParse(fields[4]) ?? -1) < 0) {
-          throw const FormatException('Verifique timestamp UTC com Z e duração inteira não negativa.');
-        }
       }
       final records = TelephonyExecutor.parseCdrCsv(input);
       final groups = TelephonyExecutor.aggregateErbTowers(records);
