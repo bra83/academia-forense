@@ -20,6 +20,8 @@ void main() {
         (MethodCall call) async {
           calls.add(call);
           switch (call.method) {
+            case 'detectInstalledEngines':
+              return [SherpaOnnxPackages.release];
             case 'initEngine':
               return {'success': true, 'engine': 'com.k2fsa.sherpa.onnx.tts.engine'};
             case 'getAvailableVoices':
@@ -77,10 +79,11 @@ void main() {
       expect(ok, isTrue);
       expect(motorA.state, MotorPlaybackState.idle);
       expect(motorA.selectedVoice, 'pt_BR-kokoro-braseiro-neural');
+      expect(calls.firstWhere((c) => c.method == 'initEngine').arguments['enginePackage'], SherpaOnnxPackages.release);
     });
 
     test('enqueues chunks and invokes speakChunk on bridge', () async {
-      await motorA.initialize();
+      expect(await motorA.initialize(), isTrue);
 
       const text = 'Primeira frase pericial. Segunda frase pericial.';
       final result = SentenceSegmenter.segment(text);
@@ -90,12 +93,18 @@ void main() {
       expect(motorA.totalChunks, result.chunks.length);
 
       final speakCall = calls.firstWhere((c) => c.method == 'speakChunk');
-      expect(speakCall.arguments['chunkId'], result.firstChunk!.id);
+      final utterance = speakCall.arguments['chunkId'] as String;
+      expect(utterance, matches(RegExp(r'^voice_\d+_\d+_' + RegExp.escape(result.firstChunk!.id) + r'$')));
       expect(speakCall.arguments['text'], result.firstChunk!.text);
+      await motorA.stop();
+      await motorA.playChunks(result.chunks);
+      final restarted = calls.lastWhere((c) => c.method == 'speakChunk');
+      expect(restarted.arguments['chunkId'], isNot(utterance));
+      expect(restarted.arguments['text'], result.firstChunk!.text);
     });
 
     test('pause, resume, and stop change motor state', () async {
-      await motorA.initialize();
+      expect(await motorA.initialize(), isTrue);
 
       final chunks = SentenceSegmenter.segment('Frase 1. Frase 2.').chunks;
       await motorA.playChunks(chunks);
@@ -112,7 +121,7 @@ void main() {
     });
 
     test('setSpeed validates and updates bridge speed', () async {
-      await motorA.initialize();
+      expect(await motorA.initialize(), isTrue);
       await motorA.setSpeed(1.24);
       expect(motorA.speed, 1.25);
 

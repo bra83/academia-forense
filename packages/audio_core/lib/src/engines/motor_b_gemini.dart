@@ -118,7 +118,7 @@ class GeminiSpeechChunk {
 /// REST client communicating with Google Gemini speech generation API (§13).
 class GeminiTtsClient {
   static const String defaultBaseUrl = 'https://generativelanguage.googleapis.com';
-  static const String defaultModel = 'gemini-2.0-flash-exp';
+  static const String defaultModel = 'gemini-3.8-flash-lite-tts';
 
   final http.Client _httpClient;
   final String _apiKey;
@@ -130,12 +130,14 @@ class GeminiTtsClient {
     http.Client? httpClient,
     String baseUrl = defaultBaseUrl,
     String model = defaultModel,
-  })  : _apiKey = apiKey,
+  })  : _apiKey = apiKey.trim(),
         _httpClient = httpClient ?? http.Client(),
         _baseUrl = baseUrl,
-        _model = model;
+        _model = model.trim().replaceFirst(RegExp(r'^models/'), '');
 
   String get model => _model;
+
+  void close()=>_httpClient.close();
 
   /// Synthesizes text to speech, returning raw PCM and a strictly compliant 44-byte WAV.
   Future<GeminiSpeechChunk> synthesize({
@@ -155,7 +157,7 @@ class GeminiTtsClient {
       throw const GeminiAuthException('Gemini API key is empty', 401);
     }
 
-    final uri = Uri.parse('$_baseUrl/v1beta/models/$_model:generateContent?key=$_apiKey');
+    final uri = Uri.parse('$_baseUrl/v1beta/models/$_model:generateContent');
     final payload = GeminiTtsPayloadBuilder.buildGenerateContentPayload(
       text: cleanText,
       voiceName: voiceName,
@@ -165,12 +167,13 @@ class GeminiTtsClient {
     try {
       response = await _httpClient.post(
         uri,
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', 'x-goog-api-key': _apiKey},
         body: jsonEncode(payload),
-      );
+      ).timeout(const Duration(seconds: 90));
     } catch (e) {
       if (e is GeminiTtsException) rethrow;
-      throw GeminiTtsException('Network error connecting to Gemini TTS: $e');
+      if (e is TimeoutException) throw const GeminiTtsException('Tempo limite da síntese Gemini (90 s).');
+      throw const GeminiTtsException('Falha de conexão com Gemini TTS.');
     }
 
     if (response.statusCode == 401 || response.statusCode == 403) {
@@ -183,10 +186,11 @@ class GeminiTtsClient {
       throw GeminiQuotaExceededException('Gemini API quota exceeded (HTTP 429)', 429);
     }
     if (response.statusCode != 200) {
-      throw GeminiTtsException('Gemini TTS error: ${response.statusCode} - ${response.body}', response.statusCode);
+      throw GeminiTtsException('Gemini TTS: HTTP ${response.statusCode} (${_apiStatus(response.body)}). Confira o modelo, acesso e faturamento.', response.statusCode);
     }
 
-    final String base64Data = _extractBase64Audio(response.body);
+    final audio = _extractAudio(response.body);
+    final String base64Data = audio.data;
     if (base64Data.isEmpty) {
       throw const GeminiTtsException('Empty audio payload received from Gemini TTS endpoint');
     }
@@ -194,7 +198,7 @@ class GeminiTtsClient {
     // Gemini may return either headerless PCM or a complete RIFF/WAV.
     // Never prepend a second WAV header (Android players then reject it).
     final decoded = base64Decode(base64Data);
-    final isWav = decoded.length >= 44 &&
+    final isWav = decoded.length >= 12 &&
         decoded[0]==0x52 && decoded[1]==0x49 &&
         decoded[2]==0x46 && decoded[3]==0x46 &&
         decoded[8]==0x57 && decoded[9]==0x41 &&
@@ -203,15 +207,25 @@ class GeminiTtsClient {
     final Uint8List wavBytes;
     final Uint8List rawPcm;
     if (isWav) {
-      final header = WavHeaderBuilder.parseAndValidateWav(decoded);
-      actualSampleRate = header.sampleRate;
-      wavBytes = decoded;
-      rawPcm = Uint8List.fromList(decoded.sublist(44));
+      final wave = _readPcmWave(decoded);
+      actualSampleRate = wave.rate;
+      rawPcm = wave.pcm;
+      wavBytes = WavHeaderBuilder.packagePcmToWav(rawPcm, sampleRate: actualSampleRate);
     } else {
-      actualSampleRate = sampleRate;
+      final mime = audio.mime.toLowerCase();
+      if (mime.isNotEmpty && !mime.startsWith('audio/l16') && !mime.startsWith('audio/pcm')) {
+        throw const GeminiTtsException('Formato de áudio não suportado ou WAV inválido.');
+      }
+      final rate = RegExp(r'rate\s*=\s*(\d+)').firstMatch(mime);
+      actualSampleRate = int.tryParse(rate?.group(1) ?? '') ?? sampleRate;
+      if (actualSampleRate < 8000 || actualSampleRate > 192000 ||
+          decoded.isEmpty || decoded.length.isOdd ||
+          RegExp(r'channels\s*=\s*(?!1(?:\D|$))\d+').hasMatch(mime)) {
+        throw const GeminiTtsException('PCM inválido: frequência, canais ou tamanho incompatíveis.');
+      }
       rawPcm = decoded;
       wavBytes = WavHeaderBuilder.packagePcmToWav(
-          decoded, sampleRate: sampleRate);
+          decoded, sampleRate: actualSampleRate);
     }
     if(rawPcm.isEmpty)throw const GeminiTtsException(
       'O Gemini retornou áudio vazio.');
@@ -230,13 +244,55 @@ class GeminiTtsClient {
     );
   }
 
-  /// Extracts base64 audio data from either generateContent or legacy TTS response formats.
-  static String _extractBase64Audio(String responseBody) {
+  static String _apiStatus(String body) {
+    try {
+      final data = jsonDecode(body);
+      final status = data['error']?['status'];
+      if (status is String && RegExp(r'^[A-Z_]{1,64}$').hasMatch(status)) return status;
+    } catch (_) {}
+    return 'erro da API';
+  }
+
+  // RIFF chunks may contain JUNK, LIST, extended fmt or padding before data.
+  static ({int rate, Uint8List pcm}) _readPcmWave(Uint8List bytes) {
+    final view = ByteData.sublistView(bytes);
+    final end = view.getUint32(4, Endian.little) + 8;
+    if (end < 12 || end > bytes.length) throw const FormatException('WAV truncado.');
+    int? rate;
+    Uint8List? pcm;
+    var pos = 12;
+    while (pos + 8 <= end) {
+      final tag = ascii.decode(bytes.sublist(pos, pos + 4), allowInvalid: true);
+      final size = view.getUint32(pos + 4, Endian.little);
+      final start = pos + 8;
+      final next = start + size + (size.isOdd ? 1 : 0);
+      if (next > end) throw const FormatException('Bloco WAV truncado.');
+      if (tag == 'fmt ') {
+        if (size < 16 || view.getUint16(start, Endian.little) != 1 ||
+            view.getUint16(start + 2, Endian.little) != 1 ||
+            view.getUint16(start + 14, Endian.little) != 16 ||
+            view.getUint16(start + 12, Endian.little) != 2) {
+          throw const FormatException('WAV não é PCM mono de 16 bits.');
+        }
+        rate = view.getUint32(start + 4, Endian.little);
+      } else if (tag == 'data' && pcm == null) {
+        pcm = Uint8List.fromList(bytes.sublist(start, start + size));
+      }
+      pos = next;
+    }
+    if (pos != end || rate == null || rate < 8000 || rate > 192000 ||
+        pcm == null || pcm.isEmpty || pcm.length.isOdd) {
+      throw const FormatException('WAV sem formato ou amostras válidas.');
+    }
+    return (rate: rate, pcm: pcm);
+  }
+
+  static ({String data, String mime}) _extractAudio(String responseBody) {
     final Map<String, dynamic> data;
     try {
       data = jsonDecode(responseBody) as Map<String, dynamic>;
     } catch (e) {
-      throw FormatException('Failed to parse Gemini JSON response: $e');
+      throw const FormatException('Resposta Gemini não é JSON válido.');
     }
 
     // 1. generateContent structure: candidates[0].content.parts[0].inlineData.data
@@ -248,10 +304,13 @@ class GeminiTtsClient {
       if (parts != null && parts.isNotEmpty) {
         for (final p in parts) {
           if (p is Map<String, dynamic>) {
-            final inlineData = p['inlineData'] as Map<String, dynamic>?;
+            final inlineData = (p['inlineData'] ?? p['inline_data']) as Map<String, dynamic>?;
             final base64String = inlineData?['data'] as String?;
             if (base64String != null && base64String.isNotEmpty) {
-              return base64String;
+              final mime = (inlineData?['mimeType'] ?? inlineData?['mime_type'] ?? '') as String;
+              if (mime.isEmpty || mime.toLowerCase().startsWith('audio/')) {
+                return (data: base64String, mime: mime);
+              }
             }
           }
         }
@@ -261,10 +320,10 @@ class GeminiTtsClient {
     // 2. Legacy / alternative structure: audioContent
     final audioContent = data['audioContent'] as String?;
     if (audioContent != null && audioContent.isNotEmpty) {
-      return audioContent;
+      return (data: audioContent, mime: '');
     }
 
-    return '';
+    return (data: '', mime: '');
   }
 }
 
