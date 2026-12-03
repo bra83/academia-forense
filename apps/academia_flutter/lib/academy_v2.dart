@@ -19,6 +19,7 @@ import 'services/report_v2.dart';
 import 'services/study_backup.dart';
 import 'labs/guided_lab_panel.dart';
 import 'labs/guided_lab_catalog.dart';
+import 'labs/guided_lab_engine.dart';
 
 class AcademiaV2Screen extends StatefulWidget {
   const AcademiaV2Screen({super.key, required this.database,this.privateLibrary, this.fixtureMode = false});
@@ -477,6 +478,7 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
   }
 
   void _setLabDomain(LabDomain d) {
+    if(_labBusy)return;
     setState(() {
       _domain=d;_labOutput='';
       _labInput.text=d==LabDomain.telephony?_sampleCdr:
@@ -492,63 +494,10 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
     if(_labBusy)return;
     setState(() {_labBusy=true;_labOutput='Processando entradas informadas...';});
     try{
-      final input=_labInput.text.trim();
-      if(input.isEmpty)throw const FormatException('Entrada vazia.');
-      final output=StringBuffer();
-      switch(_domain){
-        case LabDomain.telephony:
-          final rows=TelephonyExecutor.parseCdrCsv(input);
-          final groups=TelephonyExecutor.aggregateErbTowers(rows);
-          output.writeln('CDRs analisados: '+rows.length.toString());
-          groups.forEach((tower,stats)=>output.writeln(
-            'ERB '+tower+': '+stats.totalHits.toString()+' registros, '+
-            stats.totalDurationSec.toString()+' segundos.'));
-          output.writeln('A ERB não determina a localização precisa do aparelho.');
-          break;
-        case LabDomain.digitalForensics:
-          final hashes=DigitalForensicsExecutor.calculateHashes(utf8.encode(input));
-          output.writeln('SHA-256 da entrada: '+hashes.sha256);
-          output.writeln('MD5 (legado, não recomendado como prova única): '+hashes.md5);
-          break;
-        case LabDomain.linguistics:
-          final markers=LinguisticsExecutor.analyzeLexicalMarkers(input);
-          output.writeln('Marcadores discursivos: '+markers.length.toString());
-          for(final m in markers) {output.writeln(m.category+': '+m.token);}
-          output.writeln('Marcadores não são detectores de mentira.');
-          break;
-        case LabDomain.mathematics:
-          final values=input.split(',').map((x)=>double.parse(x.trim())).toList();
-          if(values.length!=3)throw const FormatException(
-            'Informe: priori,sensibilidade,especificidade');
-          final r=MathematicsExecutor.computeBayesianProbability(
-            prior:values[0],sensitivity:values[1],specificity:values[2]);
-          output.writeln('P(H|E): '+r.posterior.toStringAsFixed(6));
-          output.writeln('P(E): '+r.probabilityEvidence.toStringAsFixed(6));
-          break;
-        case LabDomain.programming:
-          final result=ProgrammingExecutor.executeSql(
-            setupStatements:[
-              'CREATE TABLE lab_data (id INT, val TEXT);',
-              "INSERT INTO lab_data VALUES (1,'Evidencia A'),(2,'Evidencia B');",
-            ],query:input);
-          output.writeln('Colunas: '+result.columnNames.join(', '));
-          for(final row in result.rows) {output.writeln(row.toString());}
-          break;
-        case LabDomain.informatics:
-          final perm=InformaticsExecutor.parsePermissions(input);
-          output.writeln('Permissões POSIX: '+perm.rwxString);
-          break;
-        case LabDomain.multimedia:
-          final parts=input.split(',').map((x)=>int.parse(x.trim())).toList();
-          if(parts.length!=4)throw const FormatException(
-            'Informe sampleRate,bitDepth,channels,bytes.');
-          final r=MultimediaExecutor.inspectAudioProperties(
-            sampleRateHz:parts[0],bitDepth:parts[1],channels:parts[2],
-            totalAudioBytes:parts[3]);
-          output.writeln('Duração calculada: '+r.durationSeconds.toString()+'s');
-          break;
-      }
-      final labId='academia_lab_'+_domain.value;
+      final domain=_domain;
+      final input=_labInput.text;
+      final output=executeFreeLab(domain,input);
+      final labId='academia_lab_'+domain.value;
       await db.transaction(() async {
         await db.curriculumDao.insertCurriculum(CurriculumsCompanion.insert(
           id:'academia_pratica',name:'Práticas locais',version:'1',
@@ -561,8 +510,8 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
           id:'academia_pratica_ch0',volumeId:'academia_pratica_v0',
           chapterNumber:0,title:'Práticas avulsas',orderIndex:0));
         await db.laboratoryDao.insertLaboratory(LaboratoriesCompanion.insert(
-          id:labId,chapterId:'academia_pratica_ch0',domain:_domain.value,
-          title:'Prática '+_domain.displayName,environmentType:'Cálculo local',
+          id:labId,chapterId:'academia_pratica_ch0',domain:domain.value,
+          title:'Prática '+domain.displayName,environmentType:'Cálculo local',
           instructionsMarkdown:'Exercício executado com entrada fornecida',
           verificationRubricJson:'{}'));
         await db.laboratoryDao.recordLaboratoryRun(
@@ -873,11 +822,20 @@ class _AcademiaV2ScreenState extends State<AcademiaV2Screen> {
           decoration:const InputDecoration(labelText:'Área',border:OutlineInputBorder()),
           items:LabDomain.values.map((d)=>DropdownMenuItem(
             value:d,child:Text(d.displayName))).toList(),
-          onChanged:(d){if(d!=null)_setLabDomain(d);}),
+          onChanged:_labBusy?null:(d){if(d!=null)_setLabDomain(d);}),
         const SizedBox(height:10),
-        TextField(controller:_labInput,minLines:2,maxLines:9,
+        Text(_domain==LabDomain.digitalForensics?'Digite o texto exato: espaços e quebras de linha integram os bytes do hash.':
+          _domain==LabDomain.telephony?'CSV sintético: mantenha o cabeçalho; horários UTC com Z, duração em segundos e chaves únicas.':
+          _domain==LabDomain.programming?'Banco temporário: lab_data(id, val, status), quatro linhas fictícias. Use SELECT para consultar.':
+          _domain==LabDomain.mathematics?'Ordem: probabilidade prévia, sensibilidade, especificidade. Valores entre 0 e 1, ponto decimal.':
+          _domain==LabDomain.informatics?'Três dígitos octais: proprietário, grupo e outros.':
+          _domain==LabDomain.multimedia?'Ordem: taxa de amostragem em Hz, bits por amostra, canais e bytes de áudio PCM, sem cabeçalho.':
+          'Digite uma frase fictícia. A ferramenta localiza marcas lexicais, não determina veracidade.'),
+        const SizedBox(height:8),
+        TextField(controller:_labInput,minLines:2,maxLines:9,readOnly:_labBusy,
+          onChanged:(_)=>setState(()=>_labOutput=''),
           decoration:const InputDecoration(
-            labelText:'Dados para processar (exemplo editável)',
+            labelText:'Dados sintéticos para processar (exemplo editável)',
             border:OutlineInputBorder())),
         const SizedBox(height:10),
         FilledButton.icon(onPressed:_labBusy?null:_runLab,
