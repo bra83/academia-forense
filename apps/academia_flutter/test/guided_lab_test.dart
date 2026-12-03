@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -73,6 +75,37 @@ void main(){
     final edited=[lines[0],lines[1],lines[3]].join('\n');
     expect(executeGuidedLab(l,edited),contains('ERB_A: 2 registro(s); 75 s'));
     expect(executeGuidedLab(l,l.input),contains('Agregação suspensa'));
+  });
+  test('free hash uses exact UTF-8 bytes, including spaces and newlines',(){
+    for(final input in ['', 'A', ' A ', 'A\n', 'ação']){
+      final bytes=utf8.encode(input);
+      final output=executeFreeLab(LabDomain.digitalForensics,input);
+      expect(output,contains(sha256.convert(bytes).toString()));
+      expect(output,contains(bytes.length.toString()+' bytes'));
+    }
+  });
+  test('free and guided validators reject invalid probabilities, modes and PCM parameters',(){
+    for(final d in [LabDomain.mathematics,LabDomain.informatics,LabDomain.multimedia]){
+      final l=guidedLabs.firstWhere((x)=>x.domain==d);
+      expect(executeFreeLab(d,l.input),executeGuidedLab(l,l.input));
+    }
+    expect(()=>executeFreeLab(LabDomain.mathematics,'0,1,1'),throwsFormatException);
+    expect(()=>executeFreeLab(LabDomain.mathematics,'NaN,0.9,0.9'),throwsFormatException);
+    expect(()=>executeFreeLab(LabDomain.informatics,'789'),throwsFormatException);
+    expect(()=>executeFreeLab(LabDomain.multimedia,'0,16,2,1'),throwsFormatException);
+    expect(executeFreeLab(LabDomain.multimedia,'48000,16,2,192001'),contains('ALERTA'));
+    expect(()=>executeFreeLab(LabDomain.programming,'DELETE FROM lab_data'),throwsFormatException);
+  });
+  test('CDR dates cannot silently normalize, and coordinate columns remain supported',(){
+    final valid=lab('TEL01').input;
+    for(final value in ['2026-02-30T10:00:00Z','2026-01-01T25:00:00Z','2026-01-01T10:60:00Z','2026-01-01T10:00:00']){
+      expect(()=>executeFreeLab(LabDomain.telephony,valid.replaceFirst('2026-01-01T10:00:00Z',value)),throwsFormatException);
+    }
+    final lines=valid.split('\n');
+    final extended=[lines.first+',latitude,longitude',for(final row in lines.skip(1)) row+',-19.92,-43.94'].join('\n');
+    expect(executeFreeLab(LabDomain.telephony,extended),contains('ERB_A: 2 registro(s); 75 s'));
+    expect(()=>executeFreeLab(LabDomain.telephony,extended.replaceFirst('-19.92','91')),throwsFormatException);
+    expect(()=>executeFreeLab(LabDomain.telephony,lab('TEL03').input.replaceFirst('2026-01-01T10:05:00Z','bad')),throwsFormatException);
   });
   testWidgets('guided workflow requires original calculation and correct answer, saves conclusion',(tester) async {
     SharedPreferences.setMockInitialValues({});
